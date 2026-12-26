@@ -1,88 +1,106 @@
-FROM alpine:3.18 as base
 
+# ======================
+# 1. otherjre Step:
+# |> install clojure,
+# |> remove default openjdk dependencies,
+# |> install a custom jre (corretto),
+# |> invoke jlink on corretto and strip debug symbols
+# |> no need: install maven
+# |> no need: build the clojure project against/linking-to a custom JRE
+# ======================
+FROM alpine:3.24 AS otherjre
+
+COPY ./scripts/cljsheet-options.sh /app/scripts/cljsheet-options.sh
+WORKDIR /app
+
+# Default to UTF-8 file.encoding
+ENV LANG='en_US.UTF-8' LANGUAGE='en_US:en' LC_ALL='en_US.UTF-8'
+ENV CLOJURE_VERSION=1.12.2.1565
+
+# ============
+# versions
 #ARG version=8.382.05.1
 #ARG version=22.0.0.37.1; builds, no maven
-ARG version=21.0.2.14.1
 # works with maven
+ARG CORRETTO_VERSION=21.0.6.7.1
 
-#slim build with jlink to keep jre size at a minimum
-RUN wget -O /THIRD-PARTY-LICENSES-20200824.tar.gz https://corretto.aws/downloads/resources/licenses/alpine/THIRD-PARTY-LICENSES-20200824.tar.gz && \
-    echo "82f3e50e71b2aee21321b2b33de372feed5befad6ef2196ddec92311bc09becb  /THIRD-PARTY-LICENSES-20200824.tar.gz" | sha256sum -c - && \
-    tar x -ovzf THIRD-PARTY-LICENSES-20200824.tar.gz && \
-    rm -rf THIRD-PARTY-LICENSES-20200824.tar.gz && \
-    wget -O /etc/apk/keys/amazoncorretto.rsa.pub https://apk.corretto.aws/amazoncorretto.rsa.pub && \
-    SHA_SUM="6cfdf08be09f32ca298e2d5bd4a359ee2b275765c09b56d514624bf831eafb91" && \
-    echo "${SHA_SUM}  /etc/apk/keys/amazoncorretto.rsa.pub" | sha256sum -c - && \
-    echo "https://apk.corretto.aws" >> /etc/apk/repositories && \
-    apk add --no-cache amazon-corretto-21=$version-r0 binutils && \
-    /usr/lib/jvm/default-jvm/bin/jlink --add-modules "$(java --list-modules | sed -e 's/@[0-9].*$/,/' | tr -d \\n)" --no-man-pages --no-header-files --strip-debug --output /opt/corretto-slim && \
-    apk del binutils amazon-corretto-21 && \
-    mkdir -p /usr/lib/jvm/ && \
-    mv /opt/corretto-slim /usr/lib/jvm/java-21-amazon-corretto && \
-    ln -sfn /usr/lib/jvm/java-21-amazon-corretto /usr/lib/jvm/default-jvm
-    # && \
-    #chown 1000:1000
+# ============
+# slim build with jlink to keep jre size at a minimum
+RUN <<EOF
 
+if ! (MODE="containerfile-containerfile-install-deps" . "/app/scripts/gojek.sh"); then
+    printf "\n|> [ERROR]: could not execute the [containerfile-containerfile-install-deps] function from the [gojek.sh] shellscript. Exiting now...\n\n"
+    return 1
+fi
+printf "\n|> [PASS]: successfully run [containerfile-containerfile-install-deps] from [/app/scripts/gojek.sh]. Proceeding..."
+
+EOF
 
 ENV LANG C.UTF-8
 ENV JAVA_HOME=/usr/lib/jvm/default-jvm
-#ENV JAVA_HOME="$(/usr/libexec/java_home -v 21)"
 ENV PATH=$PATH:/usr/lib/jvm/default-jvm/bin
 
-#ARG APPLICATION_USER=appuser
-#RUN adduser --no-create-home -u 1000 -D $APPLICATION_USER && \
-#    mkdir /app && \
-#    chown -R $APPLICATION_USER /app
+# ======================
+# 2. Builder Step:
+# build the clojure project using a custom JRE
+# ======================
+FROM alpine:3.22 AS builder
 
-# ====== maven setup, new layer ======
+# The global pack.toml file goes to:
+ENV PACK_USER_DIR="$XDG_CONFIG_HOME/pack/pack.toml"
 
-FROM base as build
+# The built compiler as well as installed libraries and applications go to:
+ENV PACK_STATE_DIR="$XDG_STATE_HOME/pack/"
 
-ENV MAVEN_VERSION 3.9.2
-ENV MAVEN_HOME /usr/lib/mvn
-#ENV PATH $MAVEN_HOME/bin:$PATH
-ENV PATH=$PATH:$MAVEN_HOME/bin:$PATH
+# Cached .ipkg files and git repositories go to:
+ENV PACK_CACHE_DIR="$XDG_CACHE_HOME/pack/"
 
-ARG APPLICATION_USER=appuser
-RUN adduser --no-create-home -u 1000 -D $APPLICATION_USER && \
-    mkdir -p /app && \
-    chown -R $APPLICATION_USER /app
+RUN <<EOF
 
+if ! (MODE="containerfile-install-clojure" . "/app/scripts/gojek.sh"); then
+    printf "\n|> [ERROR]: could not execute the [containerfile-install-clojure] function from the [gojek.sh] shellscript. Exiting now...\n\n"
+    return 1
+fi
+printf "\n|> [PASS]: successfully run [containerfile-install-clojure] from [/app/scripts/gojek.sh]. Proceeding..."
+
+if ! (ls -allhtr "/containerfile-install-clojure-pkg.tar.gz"); then
+    echo "|> containerfile-install-clojure NOT FOUND. EXITING..."
+    return 1
+fi
+echo "|> FOUND THE SO TARBALL \O/ ...[PASSED]"
+
+echo && echo
+EOF
+
+# run tests
 WORKDIR /app
-
 COPY . .
+COPY --from=otherjre /usr/lib/jvm/java-21-amazon-corretto  /usr/lib/jvm/
+RUN ln -sfn /usr/lib/jvm/java-21-amazon-corretto /usr/lib/jvm/default-jvm
+RUN ls -allhtr
+RUN <<EOF
 
-RUN wget http://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz && \
-  tar -zxvf apache-maven-$MAVEN_VERSION-bin.tar.gz && \
-  rm apache-maven-$MAVEN_VERSION-bin.tar.gz && \
-  mv apache-maven-$MAVEN_VERSION /usr/lib/mvn && \
-  mvn validate && mvn compile exec:java -Dexec.mainClass="com.meucafelist.app.App" && \
-  mvn test && \
-  mvn package -f .
+if ! (MODE="containerfile-clojure-tests" . "/app/scripts/gojek.sh"); then
+    echo "|> [ERROR]: could not execute the [containerfile-clojure-tests] function from the [gojek.sh] shellscript. Exiting now...\n\n"
+    return 1
+fi
+printf "\n|> [PASS]: successfully run [containerfile-clojure-tests] from [/app/scripts/gojek.sh]. Proceeding..."
 
-# ====================
-#
-# take from where the first stopped
-FROM base as relay
+EOF
 
-ARG APPLICATION_USER=appuser
-RUN adduser --no-create-home -u 1000 -D $APPLICATION_USER && \
-    mkdir -p /app && \
-    chown -R $APPLICATION_USER /app
+# ======================
+# 3. Relay Step: provide artifacts
+# ======================
+FROM alpine:3.24 as relay
 
-USER 1000
+WORKDIR /tests
 
-#COPY --from=build --chown=1000:1000 ./server/src/main/java/com/meucafelist/app/App.java /app/App.java
-# the name of the snapshot is defined in the pom.xml
-COPY --from=build --chown=1000:1000 /app/target/server-1.0-SNAPSHOT.jar /app/App.jar
-#COPY --from=build /app/target/server-1.0-SNAPSHOT.jar /app/App.jar
-WORKDIR /app
+COPY --from=builder /app/test_result_*_.txt .
 
-EXPOSE 8080
-#ENTRYPOINT/CMD [ "/jre/bin/java", "-jar", "/app/app.jar" ]
-ENTRYPOINT [ "/usr/lib/jvm/default-jvm/bin/java", "-jar", "/app/App.jar" ]
-#ENTRYPOINT [ "/usr/lib/jvm/default-jvm/bin/java", "/app/mcl.java" ]
-##ENTRYPOINT [ "mvn", "compile" "exec:java", "-Dexec.mainClass=", "com.meucafelist.app", "-f", "./server/pom.xml", "-e"]
+# set command to be executed when the container starts
+ENTRYPOINT ["/bin/sh", "-c"]
 
-
+# set argument to be fed to the entrypoint
+#CMD ["apk upgrade && apk update && apk add dune ocaml musl-dev"]
+CMD ["cat /tests/test_result_*_.txt"]
 
